@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+import NIOConcurrencyHelpers
 import NIOCore
 import NIOFTP
 import NIOPosix
@@ -168,32 +169,34 @@ public final class FTPClient: Sendable {
             )
         }
         let loop = group.next()
-        let greetingPromise = loop.makePromise(of: FTPReply.self)
-        let channel: Channel
-        do {
-            channel = try await ClientBootstrap(group: loop)
-                .connectTimeout(configuration.connectTimeout)
-                .channelInitializer { channel in
-                    channel.eventLoop.makeCompletedFuture {
-                        if let tls, tls.settings.mode == .implicit {
-                            try channel.pipeline.syncOperations.addHandler(
-                                NIOSSLClientHandler(context: tls.context, serverHostname: tls.hostname)
-                            )
-                        }
+        // A host name can resolve to several addresses, and NIO then opens a channel for each one it
+        // tries. Every channel gets its own greeting, so that a failed or abandoned attempt cannot
+        // complete the greeting of the channel that wins.
+        let (channel, greetingFuture) = try await ClientBootstrap(group: loop)
+            .connectTimeout(configuration.connectTimeout)
+            .connect(host: configuration.host, port: configuration.port) { channel in
+                channel.eventLoop.makeCompletedFuture {
+                    if let tls, tls.settings.mode == .implicit {
+                        try channel.pipeline.syncOperations.addHandler(
+                            NIOSSLClientHandler(context: tls.context, serverHostname: tls.hostname)
+                        )
+                    }
+                    // The handler always completes the promise, at the latest when it is removed.
+                    let greetingPromise = channel.eventLoop.makePromise(of: FTPReply.self)
+                    do {
                         try channel.pipeline.syncOperations.addHandler(
                             NIOFTPClientHandler(greetingPromise: greetingPromise)
                         )
+                    } catch {
+                        greetingPromise.fail(error)
+                        throw error
                     }
+                    return (channel, greetingPromise.futureResult)
                 }
-                .connect(host: configuration.host, port: configuration.port)
-                .get()
-        } catch {
-            greetingPromise.fail(error)
-            throw error
-        }
+            }
 
         do {
-            let greeting = try await greetingPromise.futureResult.get()
+            let greeting = try await greetingFuture.get()
             if let tls, tls.settings.mode == .explicit {
                 try await Self.upgradeToTLS(channel: channel, context: tls.context, hostname: tls.hostname)
             }
@@ -491,48 +494,80 @@ public final class FTPClient: Sendable {
         try await self.lock.withLock {
             let data = try await self.openDataConnection()
 
-            let finalReply: EventLoopFuture<FTPReply>
-            let started: EventLoopFuture<FTPReply>
-            do {
-                if offset > 0 {
-                    let rest = try await self.channel.sendFTPCommand(.rest(offset)).get()
-                    guard rest.code == .fileActionPendingFurtherInformation else {
-                        throw NIOFTPError.negativeReply(rest)
-                    }
-                }
-
-                // Succeeded by the first preliminary reply, or by a positive final reply if the server
-                // skips the preliminary one. Failed by a negative final reply.
-                let startedPromise = self.channel.eventLoop.makePromise(of: FTPReply.self)
-                finalReply = self.channel.sendFTPCommand(command) { startedPromise.succeed($0) }
-                finalReply.whenComplete { result in
-                    switch result {
-                    case .success(let reply) where reply.isPositive:
-                        startedPromise.succeed(reply)
-                    case .success(let reply):
-                        startedPromise.fail(NIOFTPError.negativeReply(reply))
-                    case .failure(let error):
-                        startedPromise.fail(error)
-                    }
-                }
-                started = startedPromise.futureResult
-                _ = try await started.get()
-            } catch {
-                try? await data.channel.close().get()
-                throw error
-            }
-
+            // From here on the data channel is ours to clean up. Everything that can fail happens inside
+            // executeThenClose, which finishes the writer before closing on every path. Closing only the
+            // channel is not enough: NIOAsyncWriter traps if it is released before finish() is called.
             return try await data.executeThenClose { inbound, outbound in
-                let result = try await body(inbound, outbound)
-                // Half-close: the shutdown is sent once pending writes are flushed, which marks the end
-                // of an upload. Closing fully here instead would discard unsent data.
-                outbound.finish()
-                // Keep the connection open until the server confirms it has received everything.
-                let reply = try await finalReply.get()
-                guard reply.code.category == .positiveCompletion else {
-                    throw NIOFTPError.negativeReply(reply)
+                // Why the command failed, if it has. See below.
+                let commandFailure = NIOLockedValueBox<(any Error)?>(nil)
+                do {
+                    try Task.checkCancellation()
+
+                    if offset > 0 {
+                        let rest = try await self.channel.sendFTPCommand(.rest(offset)).get()
+                        guard rest.code == .fileActionPendingFurtherInformation else {
+                            throw NIOFTPError.negativeReply(rest)
+                        }
+                        // Do not stop between REST and the transfer command: the server would apply the
+                        // offset to the next transfer.
+                    }
+
+                    // Succeeded by the first preliminary reply, or by a positive final reply if the server
+                    // skips the preliminary one. Failed by a negative final reply.
+                    let startedPromise = self.channel.eventLoop.makePromise(of: FTPReply.self)
+                    let finalReply = self.channel.sendFTPCommand(command) { startedPromise.succeed($0) }
+                    finalReply.whenComplete { result in
+                        switch result {
+                        case .success(let reply) where reply.isPositive:
+                            startedPromise.succeed(reply)
+                            return
+                        case .success(let reply):
+                            commandFailure.withLockedValue { $0 = NIOFTPError.negativeReply(reply) }
+                        case .failure(let error):
+                            commandFailure.withLockedValue { $0 = error }
+                        }
+                        startedPromise.fail(commandFailure.withLockedValue { $0! })
+                        // If `body` is already running, the server may never close the data connection
+                        // itself (the control connection may be gone), so unblock it.
+                        Self.abort(data.channel)
+                    }
+                    _ = try await startedPromise.futureResult.get()
+
+                    let result = try await body(inbound, outbound)
+                    // Cancellation ends the inbound stream as if the transfer were complete. Without this
+                    // check a cancelled download would wait for a final reply that cannot come, because the
+                    // server is blocked sending data nobody reads.
+                    try Task.checkCancellation()
+                    // Half-close: the shutdown is sent once pending writes are flushed, which marks the end
+                    // of an upload. Closing fully here instead would discard unsent data.
+                    outbound.finish()
+                    // Keep the connection open until the server confirms it has received everything.
+                    let reply = try await finalReply.get()
+                    guard reply.code.category == .positiveCompletion else {
+                        throw NIOFTPError.negativeReply(reply)
+                    }
+                    return result
+                } catch {
+                    Self.abort(data.channel)
+                    // Prefer the server's reason to its side effects, such as a write to a closed channel.
+                    throw commandFailure.withLockedValue { $0 } ?? error
                 }
-                return result
+            }
+        }
+    }
+
+    /// Close a data channel at once, without the TLS closing handshake.
+    ///
+    /// After a failure the peer may not answer `close_notify`, and waiting for it would hold up the
+    /// session until NIOSSL's shutdown timeout. Skipping it also lets a TLS server tell an abandoned
+    /// upload from a complete one.
+    private static func abort(_ channel: Channel) {
+        channel.eventLoop.execute {
+            if let tls = try? channel.pipeline.syncOperations.context(handlerType: NIOSSLClientHandler.self) {
+                // Closing from the TLS handler's context starts at the handler before it.
+                tls.close(promise: nil)
+            } else {
+                channel.close(promise: nil)
             }
         }
     }
